@@ -343,6 +343,113 @@ static char *pad16(const char *data, size_t len, size_t *out_len) {
     return buf;
 }
 
+/* ---- Vivo kernel compatibility: fix KO image before insmod ---- */
+
+/* Mangle the "vermagic=" tag in .modinfo so the kernel does not recognize
+ * it and falls through to try_to_force_load().  On Vivo V2309A the stock
+ * kernel appends a vendor suffix ("vivo") to its vermagic string; the
+ * GKI-compiled dfroot.ko has the standard string, so check_modinfo() would
+ * normally reject it with ENOEXEC.  With the tag mangled, try_to_force_load
+ * logs a taint warning and returns 0 — the module loads.
+ * Prerequisite: MODULE_SIG_FORCE=n (confirmed absent on android14-11-maybe-
+ * dirty; KSuRoot and KernelSU-Next LKM load unsigned modules on this family). */
+static void mangle_ko_vermagic(uint8_t *ko, size_t len) {
+    static const char key[] = "vermagic=";
+    const size_t klen = sizeof(key) - 1; /* 9 bytes, no NUL */
+    for (size_t i = 0; i + klen < len; i++) {
+        if (memcmp(ko + i, key, klen) == 0) {
+            ko[i] = 'x'; /* "vermagic=" → "xrmagic=" — kernel skips check */
+            printf("vermagic: mangled at ko+0x%zx (try_to_force_load path)\n", i);
+            return;
+        }
+    }
+    printf("vermagic: WARNING — tag not found in ko image\n");
+}
+
+/* Zero the per-symbol CRC fields in the ELF64 __versions section.
+ * When CONFIG_MODVERSIONS=y the kernel calls check_version() for every
+ * imported symbol.  The stock GKI dfroot.ko was built against unmodified
+ * android14-6.1 CRCs; the Vivo kernel may differ.  Setting every CRC to
+ * zero makes check_version() fall into the "symbol not found in module's
+ * table → assume match" branch (kernel/module/version.c) and skip the
+ * comparison — the module passes the CRC gate unchanged.
+ * Each __versions entry is { u32 crc; char name[64]; } = 68 bytes.
+ * If the section is absent (MODVERSIONS=n ko) the function logs and exits. */
+static void mangle_ko_modversions(uint8_t *ko, size_t len) {
+    /* Minimal ELF64 LE sanity check */
+    if (len < 64) return;
+    if (ko[0] != 0x7f || ko[1] != 'E' || ko[2] != 'L' || ko[3] != 'F') return;
+    if (ko[4] != 2 /* ELFCLASS64 */ || ko[5] != 1 /* ELFDATA2LSB */) return;
+
+    uint64_t shoff     = *(uint64_t *)(ko + 40);
+    uint16_t shentsize = *(uint16_t *)(ko + 58);
+    uint16_t shnum     = *(uint16_t *)(ko + 60);
+    uint16_t shstrndx  = *(uint16_t *)(ko + 62);
+
+    if (!shoff || shentsize < 64 || !shnum || shstrndx >= shnum) return;
+    if (shoff + (uint64_t)shnum * shentsize > len) return;
+
+    uint8_t  *strtab_sh  = ko + shoff + (uint64_t)shstrndx * shentsize;
+    uint64_t  strtab_off = *(uint64_t *)(strtab_sh + 24);
+    uint64_t  strtab_sz  = *(uint64_t *)(strtab_sh + 32);
+    if (!strtab_off || strtab_off + strtab_sz > len) return;
+
+    for (uint16_t i = 0; i < shnum; i++) {
+        uint8_t  *sh   = ko + shoff + (uint64_t)i * shentsize;
+        uint32_t  noff = *(uint32_t *)(sh + 0);
+        if (strtab_off + noff + 11 > len) continue;
+        if (memcmp(ko + strtab_off + noff, "__versions", 10) != 0) continue;
+
+        uint64_t sec_off = *(uint64_t *)(sh + 24);
+        uint64_t sec_sz  = *(uint64_t *)(sh + 32);
+        if (!sec_off || sec_off + sec_sz > len) break;
+
+        /* Zero only the 4-byte CRC at the head of each 68-byte entry */
+        uint64_t zeroed = 0;
+        for (uint64_t e = 0; e + 4 <= sec_sz; e += 68) {
+            memset(ko + sec_off + e, 0, 4);
+            zeroed++;
+        }
+        printf("modversions: zeroed %llu CRC(s) in __versions"
+               " (kernel will assume-match)\n", (unsigned long long)zeroed);
+        return;
+    }
+    printf("modversions: __versions absent (MODVERSIONS=n ko — no action needed)\n");
+}
+
+/* Log whether .symtab is present.  Vivo kernels are reported to reject
+ * fully-stripped modules; the DONGDERS build uses --strip-debug so .symtab
+ * should be intact, but we log it so the run log makes the state clear. */
+static void check_ko_symtab(const uint8_t *ko, size_t len) {
+    if (len < 64) return;
+    if (ko[0] != 0x7f || ko[1] != 'E' || ko[2] != 'L' || ko[3] != 'F') return;
+    if (ko[4] != 2 || ko[5] != 1) return;
+
+    uint64_t shoff     = *(uint64_t *)(ko + 40);
+    uint16_t shentsize = *(uint16_t *)(ko + 58);
+    uint16_t shnum     = *(uint16_t *)(ko + 60);
+    uint16_t shstrndx  = *(uint16_t *)(ko + 62);
+
+    if (!shoff || shentsize < 64 || !shnum || shstrndx >= shnum) return;
+    if (shoff + (uint64_t)shnum * shentsize > len) return;
+
+    const uint8_t *strtab_sh  = ko + shoff + (uint64_t)shstrndx * shentsize;
+    uint64_t       strtab_off = *(uint64_t *)(strtab_sh + 24);
+    uint64_t       strtab_sz  = *(uint64_t *)(strtab_sh + 32);
+    if (!strtab_off || strtab_off + strtab_sz > len) return;
+
+    for (uint16_t i = 0; i < shnum; i++) {
+        const uint8_t *sh   = ko + shoff + (uint64_t)i * shentsize;
+        uint32_t       noff = *(uint32_t *)(sh + 0);
+        if (strtab_off + noff + 7 > len) continue;
+        if (memcmp(ko + strtab_off + noff, ".symtab", 7) == 0) {
+            printf("symtab: .symtab present in ko image\n");
+            return;
+        }
+    }
+    printf("symtab: WARNING — .symtab absent, Vivo may reject the module\n");
+}
+
 /* Write splicehelper into crash_dump64 page cache. */
 static int patch_helper(void) {
     size_t len;
@@ -406,6 +513,14 @@ static int patch_ko(void) {
         if (!done)
             printf("vr: WARNING - ko has no vr config slot, W1c skipped\n");
     }
+
+    /* Vivo V2309A compatibility: fix the ko image before writing it to disk.
+     *   1. Mangle vermagic → kernel calls try_to_force_load (passes when SIG_FORCE=n)
+     *   2. Zero __versions CRCs → kernel "assume-match" skips CRC gate
+     *   3. Log .symtab presence for diagnostics (does not abort the run) */
+    mangle_ko_vermagic((uint8_t *)buf, len);
+    mangle_ko_modversions((uint8_t *)buf, len);
+    check_ko_symtab((const uint8_t *)buf, len);
 
     printf("patch: %s <- dfroot.ko (%zu bytes)\n", libcxx_ko_target, len);
     int ret = patch_file_cbc(libcxx_ko_target, buf, len, 0, 1);
